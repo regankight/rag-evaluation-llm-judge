@@ -13,3 +13,4 @@ Answers each check **passed**. A good check passes supported answers and fails u
 | unsupported | 16 | 13 | 10 | 6 |
 
 Unsupported answers caught (failed): RAGAS 3/16, passages-only 6/16, question-aware 10/16. Only question-aware 7, only passages-only 3 (exact McNemar p = 0.34).
+Question-aware vs RAGAS: only question-aware 9, only RAGAS 2 (exact McNemar p = 0.065).

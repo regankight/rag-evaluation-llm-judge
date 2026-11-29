@@ -75,11 +75,18 @@ class RecordingProxy:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802 (http.server's naming)
                 body = self.rfile.read(int(self.headers.get("content-length", 0)))
+                if not self.path.startswith("/"):  # "@evil.com/x" would change the upstream host
+                    self.send_error(400, "path must start with /")
+                    return
                 req = urllib.request.Request(
                     proxy.upstream + self.path,
                     data=body,
                     method="POST",
-                    headers={"content-type": "application/json", "authorization": "Bearer ollama"},
+                    # promptfoo's own key goes through (an Ollama behind an auth proxy needs it)
+                    headers={
+                        "content-type": "application/json",
+                        "authorization": self.headers.get("authorization", "Bearer ollama"),
+                    },
                 )
                 try:
                     with urllib.request.urlopen(req, timeout=600) as r:

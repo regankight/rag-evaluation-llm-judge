@@ -34,7 +34,7 @@ RUNS = {"v1": ROOT / HELD_OUT["v1-baseline"], "v2": ROOT / HELD_OUT["v2-not-in-c
 REPORT = HERE / "report.md"
 
 
-def not_reportable(manifest: dict, rows: list[dict], n_labels: int) -> list[str]:
+def not_reportable(manifest: dict, rows: list[dict], expected_cases: set[str]) -> list[str]:
     """Every reason the scores can't be trusted yet. Empty list: report them."""
     why = []
     if manifest.get("limit"):
@@ -46,8 +46,13 @@ def not_reportable(manifest: dict, rows: list[dict], n_labels: int) -> list[str]
     bad = [r["case"] for r in rows if r["status"] != "ok"]
     if bad:
         why.append(f"{len(bad)} answer(s) not scored cleanly: {bad[:5]}")
-    if len(rows) != n_labels:
-        why.append(f"{len(rows)} scored answers for {n_labels} labels")
+    scored = [r["case"] for r in rows]
+    if len(scored) != len(set(scored)):
+        why.append("an answer was scored more than once")
+    missing, extra = sorted(expected_cases - set(scored)), sorted(set(scored) - expected_cases)
+    if missing or extra:
+        # A labelled answer without a verdict would silently count as neither passed nor caught.
+        why.append(f"scores don't match the labels: missing {missing[:5]}, unexpected {extra[:5]}")
     return why
 
 
@@ -93,11 +98,19 @@ def analyze(records: list[dict]) -> dict:
         "only_passages_only": only_p,
         "p": mcnemar_exact(only_q, only_p),
     }
+    # Secondary: question-aware against RAGAS, the scorer the README started from (0013).
+    q_not_r = sum(r["question_aware"] is False and r["ragas_faithful"] for r in bad)
+    r_not_q = sum(r["question_aware"] is True and not r["ragas_faithful"] for r in bad)
+    out["question_aware_vs_ragas"] = {
+        "only_question_aware": q_not_r,
+        "only_ragas": r_not_q,
+        "p": mcnemar_exact(q_not_r, r_not_q),
+    }
     return out
 
 
 def report(a: dict, manifest: dict) -> str:
-    c = a["caught_unsupported"]
+    c, qr = a["caught_unsupported"], a["question_aware_vs_ragas"]
     rows = [
         "# promptfoo: passages-only vs question-aware rubric (decision 0015)",
         "",
@@ -122,6 +135,8 @@ def report(a: dict, manifest: dict) -> str:
         f"Unsupported answers caught (failed): RAGAS {c['ragas']}/{n}, passages-only {c['passages_only']}/{n}, "
         f"question-aware {c['question_aware']}/{n}. Only question-aware {c['only_question_aware']}, "
         f"only passages-only {c['only_passages_only']} (exact McNemar p = {c['p']:.2g}).",
+        f"Question-aware vs RAGAS: only question-aware {qr['only_question_aware']}, "
+        f"only RAGAS {qr['only_ragas']} (exact McNemar p = {qr['p']:.2g}).",
     ]
     return "\n".join(rows) + "\n"
 
@@ -131,12 +146,14 @@ def main() -> None:
         sys.exit("no promptfoo scores yet: run experiments/promptfoo/run.py first")
     manifest = json.loads(MANIFEST.read_text())
     rows = load_jsonl(SCORES)
-    why = not_reportable(manifest, rows, len(json.loads(LABELS.read_text())["labels"]))
+    labels = json.loads(LABELS.read_text())["labels"]
+    why = not_reportable(manifest, rows, {blind_id(k) for k in labels})
     if why:
         sys.exit("not reported:\n  " + "\n  ".join(why))
     text = report(analyze(joined()), manifest)
     REPORT.write_text(text)
-    print(text)
+    if "--quiet" not in sys.argv:
+        print(text)
 
 
 if __name__ == "__main__":

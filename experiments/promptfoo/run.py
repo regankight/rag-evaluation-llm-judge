@@ -43,6 +43,9 @@ METRICS = ("passages_only", "question_aware")
 REQUESTED = {"model": JUDGE, "temperature": 0, "max_tokens": 1024, "reasoning_effort": "none"}
 SCORES = HERE / f"scores-{JUDGE}.jsonl"
 MANIFEST = HERE / f"scoring-manifest-{JUDGE}.json"
+# Smoke tests and runs that fail a check go here (git-ignored), so they never overwrite the
+# committed full-run results the decision record cites.
+NOT_REPORTED = HERE / "not-reported"
 # promptfoo's own exit code when some assertions fail: expected here, the judge is meant to fail some.
 PROMPTFOO_TESTS_FAILED = 100
 
@@ -95,6 +98,21 @@ def run_problems(rows: list[dict], sent: list[dict], proxy_errors: list[str]) ->
     return problems
 
 
+def output_paths(limit: int | None, problems: list[str]) -> tuple[Path, Path]:
+    """Where this run's scores and manifest go: the committed files only for a full, clean run."""
+    if limit or problems:
+        return NOT_REPORTED / SCORES.name, NOT_REPORTED / MANIFEST.name
+    return SCORES, MANIFEST
+
+
+def upstream_from(base_url: str) -> str:
+    """Ollama's address for the proxy: OLLAMA_BASE_URL without its trailing /v1, keeping any path
+    prefix (e.g. https://host/ollama/v1 -> https://host/ollama). promptfoo sends /v1/... paths."""
+    u = urlsplit(base_url.rstrip("/"))
+    path = u.path[: -len("/v1")] if u.path.endswith("/v1") else u.path
+    return f"{u.scheme}://{u.netloc}{path}"
+
+
 def promptfoo_version() -> str:
     return json.loads((HERE / "node_modules/promptfoo/package.json").read_text())["version"]
 
@@ -112,8 +130,7 @@ def main() -> None:
     if TESTS.read_text() != render(tests):
         sys.exit("tests.yaml is stale: run build_tests.py and commit it")
 
-    u = urlsplit(os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"))
-    upstream = f"{u.scheme}://{u.netloc}"
+    upstream = upstream_from(os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"))
     env = {
         **os.environ,
         "PROMPTFOO_DISABLE_TELEMETRY": "1",  # no usage data leaves this machine
@@ -140,10 +157,15 @@ def main() -> None:
     rows = rows_from_promptfoo(raw)
     problems = settings_problems(sent)
     others = run_problems(rows, sent, proxy_errors)
-    write_rows(SCORES, rows)
+    not_ok = [r["case"] for r in rows if r["status"] != "ok"]
+    blockers = problems + others + ([f"{truncated} truncation(s)"] if truncated else [])
+    blockers += [f"{len(not_ok)} answer(s) not scored cleanly"] if not_ok else []
+    scores_path, manifest_path = output_paths(args.limit, blockers)
+    scores_path.parent.mkdir(exist_ok=True)
+    write_rows(scores_path, rows)
     manifest = {
         "about": "promptfoo llm-rubric, passages-only vs question-aware, on the grounding-labelled answers (0015)",
-        "score_file": str(SCORES.relative_to(ROOT)),
+        "score_file": str(scores_path.relative_to(ROOT)),
         "judge_model": JUDGE,
         "judge_settings_requested": REQUESTED,
         "judge_settings_sent": sorted({json.dumps(s, sort_keys=True) for s in sent}),
@@ -158,8 +180,12 @@ def main() -> None:
         "tokens": tokens,
         "versions": {"promptfoo": promptfoo_version(), "node": subprocess.getoutput("node --version")},
     }
-    MANIFEST.write_text(json.dumps(manifest, indent=1) + "\n")
+    manifest_path.write_text(json.dumps(manifest, indent=1) + "\n")
     print(f"{manifest['scored_ok']}/{len(rows)} answers scored ok, {len(sent)} judge requests")
+    if manifest_path != MANIFEST:
+        print(
+            f"Not a full clean run: written to {manifest_path.parent.relative_to(ROOT)}/, committed results untouched"
+        )
     for p in problems:
         print(f"WARNING: settings not applied: {p}")
     for p in others:

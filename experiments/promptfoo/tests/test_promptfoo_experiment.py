@@ -6,6 +6,7 @@ what the proxy records, how promptfoo's output is read, when results may be repo
 
 import json
 import re
+import socket
 import sys
 import threading
 import urllib.error
@@ -86,11 +87,12 @@ def test_both_rubrics_show_the_passages_and_only_one_the_question():
 
 @pytest.fixture
 def fake_ollama():
-    received = []
+    received, auth = [], []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             received.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+            auth.append(self.headers.get("authorization"))
             out = json.dumps({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 2}}).encode()
             self.send_response(200)
             self.send_header("content-length", str(len(out)))
@@ -102,12 +104,13 @@ def fake_ollama():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_address[1]}", received
+    yield f"http://127.0.0.1:{server.server_address[1]}", received, auth
     server.shutdown()
 
 
-def post(url, body):
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+def post(url, body, headers=None):
+    headers = {"content-type": "application/json", **(headers or {})}
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
     try:
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read())
@@ -116,7 +119,7 @@ def post(url, body):
 
 
 def test_proxy_forwards_unchanged_and_records_settings(fake_ollama):
-    upstream, received = fake_ollama
+    upstream, received, _ = fake_ollama
     body = {"model": "m", "temperature": 0, "messages": [{"role": "user", "content": "secret"}]}
     with RecordingProxy(upstream) as proxy:
         status, reply = post(proxy.base_url + "/v1/chat/completions", body)
@@ -126,8 +129,45 @@ def test_proxy_forwards_unchanged_and_records_settings(fake_ollama):
     assert proxy.errors == []
 
 
+def closed_port() -> int:
+    """A port nothing listens on: bind one, read its number, close it."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_proxy_forwards_promptfoos_key(fake_ollama):
+    upstream, _, auth = fake_ollama
+    with RecordingProxy(upstream) as proxy:
+        post(proxy.base_url + "/v1/chat/completions", {"model": "m"}, {"authorization": "Bearer real-key"})
+        post(proxy.base_url + "/v1/chat/completions", {"model": "m"})
+    assert auth == ["Bearer real-key", "Bearer ollama"]
+
+
+def test_proxy_refuses_a_path_that_would_change_the_host(fake_ollama):
+    upstream, received, _ = fake_ollama
+    with RecordingProxy(upstream) as proxy:
+        host, port = proxy.server.server_address[:2]
+        with socket.create_connection((host, port)) as conn:
+            conn.sendall(b"POST @evil.example/x HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}")
+            reply = conn.recv(100)
+    assert reply.startswith(b"HTTP/1.0 400") and received == [] and proxy.sent == []
+
+
+@pytest.mark.parametrize(
+    "base_url, upstream",
+    [
+        ("http://localhost:11434/v1", "http://localhost:11434"),
+        ("http://localhost:11434/v1/", "http://localhost:11434"),
+        ("https://gpu-box/ollama/v1", "https://gpu-box/ollama"),
+    ],
+)
+def test_upstream_keeps_a_path_prefix(base_url, upstream):
+    assert run.upstream_from(base_url) == upstream
+
+
 def test_proxy_records_upstream_down_as_an_error():
-    with RecordingProxy("http://127.0.0.1:9") as proxy:  # nothing listens on port 9
+    with RecordingProxy(f"http://127.0.0.1:{closed_port()}") as proxy:
         status, _ = post(proxy.base_url + "/v1/chat/completions", {"model": "m"})
     assert status == 502
     assert len(proxy.errors) == 1 and proxy.errors[0].startswith("upstream:")
@@ -201,24 +241,46 @@ def clean_manifest(**over):
     return {"limit": None, "settings_problems": [], "run_problems": [], "ollama_truncations": 0, **over}
 
 
+CASES = {f"{i:012x}" for i in range(41)}
+
+
 def test_clean_run_is_reportable():
-    rows = [{"case": str(i), "status": "ok"} for i in range(41)]
-    assert summarize.not_reportable(clean_manifest(), rows, 41) == []
+    rows = [{"case": c, "status": "ok"} for c in sorted(CASES)]
+    assert summarize.not_reportable(clean_manifest(), rows, CASES) == []
 
 
 @pytest.mark.parametrize(
-    "manifest, status, n",
+    "manifest, status, cases",
     [
-        (clean_manifest(limit=2), "ok", 41),
-        (clean_manifest(settings_problems=["temperature: requested 0, sent 1"]), "ok", 41),
-        (clean_manifest(ollama_truncations=1), "ok", 41),
-        (clean_manifest(), "error:question_aware", 41),
-        (clean_manifest(), "ok", 40),
+        (clean_manifest(limit=2), "ok", sorted(CASES)),
+        (clean_manifest(settings_problems=["temperature: requested 0, sent 1"]), "ok", sorted(CASES)),
+        (clean_manifest(ollama_truncations=1), "ok", sorted(CASES)),
+        (clean_manifest(), "error:question_aware", sorted(CASES)),
+        (clean_manifest(), "ok", sorted(CASES)[:40]),
+        # same count, wrong answers: one label has no verdict, one verdict has no label
+        (clean_manifest(), "ok", sorted(CASES)[:40] + ["ffffffffffff"]),
+        (clean_manifest(), "ok", sorted(CASES)[:40] + sorted(CASES)[:1]),  # scored twice
     ],
 )
-def test_anything_wrong_blocks_the_report(manifest, status, n):
-    rows = [{"case": str(i), "status": status} for i in range(n)]
-    assert summarize.not_reportable(manifest, rows, 41)
+def test_anything_wrong_blocks_the_report(manifest, status, cases):
+    rows = [{"case": c, "status": status} for c in cases]
+    assert summarize.not_reportable(manifest, rows, CASES)
+
+
+@pytest.mark.parametrize(
+    "limit, problems, committed",
+    [(None, [], True), (1, [], False), (None, ["temperature: requested 0, sent 1"], False)],
+)
+def test_only_a_full_clean_run_writes_the_committed_files(limit, problems, committed):
+    scores, manifest = run.output_paths(limit, problems)
+    assert ((scores, manifest) == (run.SCORES, run.MANIFEST)) is committed
+    if not committed:
+        assert scores.parent == manifest.parent == run.NOT_REPORTED
+
+
+def test_committed_report_matches_a_fresh_summary():
+    manifest = json.loads(run.MANIFEST.read_text())
+    assert summarize.REPORT.read_text() == summarize.report(summarize.analyze(summarize.joined()), manifest)
 
 
 def test_analyze_counts_catches_and_pairs():
@@ -238,3 +300,5 @@ def test_analyze_counts_catches_and_pairs():
     assert (c["n"], c["ragas"], c["passages_only"], c["question_aware"]) == (4, 1, 2, 3)
     assert (c["only_question_aware"], c["only_passages_only"]) == (2, 1)
     assert a["supported"]["question_aware_passed"] == 1 and a["supported"]["passages_only_passed"] == 2
+    vr = a["question_aware_vs_ragas"]
+    assert (vr["only_question_aware"], vr["only_ragas"]) == (2, 0)
