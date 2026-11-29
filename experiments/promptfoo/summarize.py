@@ -1,0 +1,160 @@
+"""Compare the two promptfoo rubrics against the blind grounding labels (decision 0015).
+
+Offline: reads scores-qwen3-14b-8k.jsonl and its manifest (written by run.py), the labels and the
+committed RAGAS scores. Writes report.md in this folder.
+
+    uv run python experiments/promptfoo/summarize.py
+
+"Caught" means the rubric FAILED the answer. A good check catches unsupported answers and passes
+supported ones. The test: on the 16 unsupported answers, exact McNemar of question-aware vs
+passages-only. Same tool, same judge, same answers: only the rubric's definition differs.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(HERE))
+
+from build_tests import blind_id  # noqa: E402
+from run import MANIFEST, METRICS, SCORES  # noqa: E402
+
+from analyze import mcnemar_exact  # noqa: E402
+from grounding import GROUPS, group  # noqa: E402
+from runs import HELD_OUT, scores_file  # noqa: E402
+from score_run import load_jsonl  # noqa: E402
+
+LABELS = ROOT / "review/grounding-labels.json"
+RUNS = {"v1": ROOT / HELD_OUT["v1-baseline"], "v2": ROOT / HELD_OUT["v2-not-in-context"]}
+REPORT = HERE / "report.md"
+
+
+def not_reportable(manifest: dict, rows: list[dict], expected_cases: set[str]) -> list[str]:
+    """Every reason the scores can't be trusted yet. Empty list: report them."""
+    why = []
+    if manifest.get("limit"):
+        why.append(f"smoke-test run (--limit {manifest['limit']}): rerun without --limit")
+    why += [f"settings not applied: {p}" for p in manifest.get("settings_problems", [])]
+    why += manifest.get("run_problems", [])
+    if manifest.get("ollama_truncations"):
+        why.append(f"Ollama truncated {manifest['ollama_truncations']} prompt(s) (decision 0005)")
+    bad = [r["case"] for r in rows if r["status"] != "ok"]
+    if bad:
+        why.append(f"{len(bad)} answer(s) not scored cleanly: {bad[:5]}")
+    scored = [r["case"] for r in rows]
+    if len(scored) != len(set(scored)):
+        why.append("an answer was scored more than once")
+    missing, extra = sorted(expected_cases - set(scored)), sorted(set(scored) - expected_cases)
+    if missing or extra:
+        # A labelled answer without a verdict would silently count as neither passed nor caught.
+        why.append(f"scores don't match the labels: missing {missing[:5]}, unexpected {extra[:5]}")
+    return why
+
+
+def joined() -> list[dict]:
+    """One record per labelled answer: human group, RAGAS faithfulness, both rubric verdicts."""
+    labels = json.loads(LABELS.read_text())["labels"]
+    answers = {v: {r["qid"]: r for r in load_jsonl(p / "answers.jsonl")} for v, p in RUNS.items()}
+    ragas = {v: {r["qid"]: r for r in load_jsonl(p / scores_file())} for v, p in RUNS.items()}
+    scores = {r["case"]: r for r in load_jsonl(SCORES)}
+    out = []
+    for key, label in sorted(labels.items()):
+        v, qid = key[:2], key[3:]
+        s = scores.get(blind_id(key), {})
+        out.append(
+            {
+                "key": key,
+                "group": group(label, answers[v][qid]["answer"]),
+                "ragas_faithful": (ragas[v][qid]["faithfulness"]["value"] or 0) >= 0.5,
+                **{m: (s.get(m) or {}).get("pass") for m in METRICS},
+            }
+        )
+    return out
+
+
+def analyze(records: list[dict]) -> dict:
+    out = {}
+    for g in GROUPS:
+        rs = [r for r in records if r["group"] == g]
+        out[g] = {
+            "n": len(rs),
+            "ragas_passed": sum(r["ragas_faithful"] for r in rs),
+            **{f"{m}_passed": sum(r[m] is True for r in rs) for m in METRICS},
+        }
+    bad = [r for r in records if r["group"] == "unsupported"]
+    only_q = sum(r["question_aware"] is False and r["passages_only"] is True for r in bad)
+    only_p = sum(r["passages_only"] is False and r["question_aware"] is True for r in bad)
+    out["caught_unsupported"] = {
+        "n": len(bad),
+        "ragas": sum(not r["ragas_faithful"] for r in bad),
+        "passages_only": sum(r["passages_only"] is False for r in bad),
+        "question_aware": sum(r["question_aware"] is False for r in bad),
+        "only_question_aware": only_q,
+        "only_passages_only": only_p,
+        "p": mcnemar_exact(only_q, only_p),
+    }
+    # Secondary: question-aware against RAGAS, the scorer the README started from (0013).
+    q_not_r = sum(r["question_aware"] is False and r["ragas_faithful"] for r in bad)
+    r_not_q = sum(r["question_aware"] is True and not r["ragas_faithful"] for r in bad)
+    out["question_aware_vs_ragas"] = {
+        "only_question_aware": q_not_r,
+        "only_ragas": r_not_q,
+        "p": mcnemar_exact(q_not_r, r_not_q),
+    }
+    return out
+
+
+def report(a: dict, manifest: dict) -> str:
+    c, qr = a["caught_unsupported"], a["question_aware_vs_ragas"]
+    rows = [
+        "# promptfoo: passages-only vs question-aware rubric (decision 0015)",
+        "",
+        "Generated by `experiments/promptfoo/summarize.py`. Same 41 blind-labelled answers as decisions 0013",
+        f"and 0014; same local judge (`{manifest['judge_model']}`). promptfoo {manifest['versions']['promptfoo']}.",
+        f"Settings that reached Ollama: `{'`, `'.join(manifest['judge_settings_sent'])}`.",
+        "",
+        "Answers each check **passed**. A good check passes supported answers and fails unsupported ones.",
+        "",
+        "| Human group | Answers | RAGAS faithfulness ≥ 0.5 | promptfoo passages-only | promptfoo question-aware |",
+        "|---|---|---|---|---|",
+    ]
+    for g in GROUPS:
+        x = a[g]
+        rows.append(
+            f"| {g.replace('_', ' ')} | {x['n']} | {x['ragas_passed']} | "
+            f"{x['passages_only_passed']} | {x['question_aware_passed']} |"
+        )
+    n = c["n"]
+    rows += [
+        "",
+        f"Unsupported answers caught (failed): RAGAS {c['ragas']}/{n}, passages-only {c['passages_only']}/{n}, "
+        f"question-aware {c['question_aware']}/{n}. Only question-aware {c['only_question_aware']}, "
+        f"only passages-only {c['only_passages_only']} (exact McNemar p = {c['p']:.2g}).",
+        f"Question-aware vs RAGAS: only question-aware {qr['only_question_aware']}, "
+        f"only RAGAS {qr['only_ragas']} (exact McNemar p = {qr['p']:.2g}).",
+    ]
+    return "\n".join(rows) + "\n"
+
+
+def main() -> None:
+    if not MANIFEST.exists():
+        sys.exit("no promptfoo scores yet: run experiments/promptfoo/run.py first")
+    manifest = json.loads(MANIFEST.read_text())
+    rows = load_jsonl(SCORES)
+    labels = json.loads(LABELS.read_text())["labels"]
+    why = not_reportable(manifest, rows, {blind_id(k) for k in labels})
+    if why:
+        sys.exit("not reported:\n  " + "\n  ".join(why))
+    text = report(analyze(joined()), manifest)
+    REPORT.write_text(text)
+    if "--quiet" not in sys.argv:
+        print(text)
+
+
+if __name__ == "__main__":
+    main()

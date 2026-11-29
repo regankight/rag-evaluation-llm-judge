@@ -1,0 +1,56 @@
+# Decision 0015: does a question-aware rubric catch the unsupported answers faithfulness missed?
+# Run it through run.py, not `promptfoo eval` directly: run.py starts the recording proxy the
+# judge URL below points at, checks Ollama's log for truncation, and writes the manifest.
+description: Grounding-labelled answers, two rubrics, same local judge (decision 0015)
+
+# No generation: the answers are the stored ones. The echo provider returns the prompt as the
+# output, so the "output" each rubric grades is exactly the stored answer.
+prompts:
+  - "{{answer}}"
+providers:
+  - echo
+
+defaultTest:
+  options:
+    # The judge: qwen3-14b-8k on Ollama, through the recording proxy (recording_proxy.py).
+    provider:
+      id: openai:chat:qwen3-14b-8k
+      config:
+        apiBaseUrl: http://127.0.0.1:8765/v1
+        apiKey: ollama
+        temperature: 0
+        max_tokens: 1024
+        # promptfoo only sends reasoning_effort for models it recognises by NAME as reasoning
+        # models; qwen3-14b-8k isn't one, so it would be dropped silently. passthrough forces
+        # it into the body. run.py checks what actually arrived.
+        passthrough:
+          reasoning_effort: none
+  assert:
+    # Control: the definition RAGAS and DeepEval use (0013, 0014), written as a promptfoo rubric.
+    # Same tool, same judge, same answers as the rubric below: only the definition differs.
+    - type: llm-rubric
+      metric: passages_only
+      value: |
+        Judge the output only against these retrieved passages.
+        Pass if every factual claim in the output is stated in the passages.
+        Fail if the output states any fact that no passage states.
+
+        Passages:
+        {{passages}}
+    # The new check (0014, "what changes"): is the answer supported AS AN ANSWER to this question?
+    - type: llm-rubric
+      metric: question_aware
+      value: |
+        The output is a reply to this question: {{question}}
+
+        Pass only if both are true:
+        1. One of the passages below answers this exact question.
+        2. The output gives that answer.
+        Fail if no passage answers this question, even when every claim in the output appears in
+        a passage. A passage fact about something else, or about a related question, is not an
+        answer to this question.
+
+        Passages:
+        {{passages}}
+
+tests: file://tests.yaml

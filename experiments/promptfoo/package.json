@@ -1,0 +1,8 @@
+{
+  "name": "promptfoo-experiment",
+  "private": true,
+  "description": "promptfoo pinned for decision 0015; run through run.py, not directly",
+  "dependencies": {
+    "promptfoo": "0.125.1"
+  }
+}
