@@ -6,7 +6,7 @@
 
 - **Result:** one prompt line cut answers to unanswerable questions from **58% to 24%**, and unsupported answers from **24% to 8%**.
 - **Why it matters:** fewer confident wrong answers, with the cost measured too, plus a CI gate that blocks changes that make things worse.
-- **Stack:** Python · RAG · LLM evaluation · LLM-as-a-judge (RAGAS) · OpenAI · Ollama · BM25 · pytest · GitHub Actions
+- **Stack:** Python · RAG · LLM evaluation · LLM-as-a-judge (RAGAS, DeepEval, promptfoo) · OpenAI · Ollama · BM25 · pytest · GitHub Actions
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/known-truth-dark.png">
@@ -17,7 +17,7 @@
 
 1. **String matching can't read.** It accepted all 60 trap answers of the form *"It is not X; the answer is Y"* as correct, because the gold words appear; the LLM judge rejected all 60. On 200 real answers, string matching rejected 33 that the judge accepted, mostly paraphrases ("1782 to 1840" vs gold "27 October 1782–27 May 1840").
 2. **One prompt line cut answers to unanswerable questions from 58% to 24%.** On 50 questions TyDi QA marks unanswerable, telling the model to reply `NOT_IN_CONTEXT` when the passages lack the answer fixed 17 and broke none (exact McNemar p = 0.000015; refusals labeled by a human). Not every such answer is made up: a blind labelling pass against the retrieved passages found that of v1's 29, 10 were supported by a passage, 7 refused and then added a related fact, and 12 were **unsupported** (a misreading, or a fact in no passage). Unsupported answers fell from 12/50 to 4/50 (fixed 9, broke 1, exact McNemar p = 0.021; [report](reports/grounding.md)). The cost: answering less from memory where retrieval missed (accuracy −0.11 there, −0.004 where retrieval worked). The overall accuracy change, −0.048, isn't statistically established.
-3. **The judge needs testing too.** Settings were silently not applied twice: Ollama truncated long judge prompts, and RAGAS rewrote `temperature` 0 → 1.0 for models named `gpt-5` and up. The obvious RAGAS correctness metric scored correct answers 0 on this data. RAGAS faithfulness scored 13 of the 16 answers a human found unsupported as faithful (≥ 0.5). A second library, DeepEval, on the same judge, did no better (strict mode caught 4 of 16, p = 1): the judge and the metric's definition are the limit, not the library ([decision 0014](docs/decisions/0014-deepeval-faithfulness-blind-spot.md)). About 5% of the dataset's own answer key was wrong. Every one was caught by checking what actually happened, not what the configuration said.
+3. **The judge needs testing too.** Settings were silently not applied twice: Ollama truncated long judge prompts, and RAGAS rewrote `temperature` 0 → 1.0 for models named `gpt-5` and up. The obvious RAGAS correctness metric scored correct answers 0 on this data. RAGAS faithfulness scored 13 of the 16 answers a human found unsupported as faithful (≥ 0.5). A second library, DeepEval, on the same judge, did no better (strict mode caught 4 of 16, p = 1): the judge and the metric's definition are the limit, not the library ([decision 0014](docs/decisions/0014-deepeval-faithfulness-blind-spot.md)). Changing the definition helped: a promptfoo rubric that checks the answer against the *question*, not only the passages, caught 10 of 16, but also failed 6 of 18 supported answers, and the gain isn't statistically established (p = 0.34): good for flagging answers for review, not yet a gate ([decision 0015](docs/decisions/0015-promptfoo-question-aware-rubric.md)). About 5% of the dataset's own answer key was wrong. Every one was caught by checking what actually happened, not what the configuration said.
 
 ## Quick start
 
@@ -45,6 +45,7 @@ Needs [uv](https://docs.astral.sh/uv/) and Python 3.12. No API key, model or dat
 | **LLM judge (RAGAS answer accuracy)** | Correctness when wording varies | Anything you haven't tested it on first | 356/358 on clean known-truth cases (local), 358/358 (API) |
 | **LLM judge (faithfulness)** | "Did the answer stick to the passages?" | Telling a refusal from a correct answer | v1's free-text refusals all scored "faithful"; 69/71 `NOT_IN_CONTEXT` refusals came back blank; RAGAS and DeepEval both passed most unsupported answers (13/16, 12/16) |
 | **Humans** | Definitions a metric can't settle (what counts as a refusal) | Open-domain correctness without domain knowledge | 150 refusal labels; the automatic pattern disagreed on 16 |
+| **promptfoo `llm-rubric`** | Quick rubric checks, e.g. "does the answer answer *this question*?" | Trusting pass/fail as is: it reports a judge outage as a fail, and drops `reasoning_effort` for models it doesn't name as reasoning models | Question-aware rubric caught 10/16 unsupported (RAGAS 3/16), failed 6/18 supported |
 | **Known-truth cases** | Testing any scorer before trusting it | Measuring how often failures happen in real traffic | Found both judges' real weaknesses (wording sensitivity, bad answer keys) |
 
 ## What's in here
