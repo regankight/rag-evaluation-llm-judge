@@ -1,0 +1,30 @@
+{
+ "about": "promptfoo llm-rubric, passages-only vs question-aware, on the grounding-labelled answers (0015)",
+ "score_file": "experiments/promptfoo/scores-qwen3-14b-8k.jsonl",
+ "judge_model": "qwen3-14b-8k",
+ "judge_settings_requested": {
+  "model": "qwen3-14b-8k",
+  "temperature": 0,
+  "max_tokens": 1024,
+  "reasoning_effort": "none"
+ },
+ "judge_settings_sent": [
+  "{\"max_tokens\": 1024, \"model\": \"qwen3-14b-8k\", \"reasoning_effort\": \"none\", \"temperature\": 0}"
+ ],
+ "settings_problems": [],
+ "run_problems": [],
+ "judge_requests": 82,
+ "proxy_errors": [],
+ "ollama_truncations": 0,
+ "rows": 41,
+ "scored_ok": 41,
+ "limit": null,
+ "tokens": {
+  "prompt_tokens": 82481,
+  "completion_tokens": 6284
+ },
+ "versions": {
+  "promptfoo": "0.125.1",
+  "node": "v24.19.0"
+ }
+}
